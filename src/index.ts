@@ -1,15 +1,6 @@
-import mqtt from "mqtt";
+import { Env, publishOrQueue } from "./mqtt";
 
-export interface Env {
-  MQTT_BROKER_URL: string;
-  MQTT_USER: string;
-  MQTT_PASS: string;
-  TG_BOT_TOKEN: string;
-  ADMIN_PASSWORD?: string;
-  OPERATOR_PASSWORD?: string;
-  CLUB_PREFIX: string;
-  BILLIARDS_KV: KVNamespace;
-}
+export type { Env };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -21,7 +12,7 @@ export default {
       const rawBody = await request.text();
       const bodyJson = JSON.parse(rawBody);
 
-      // 🤖 1. Входящий Webhook от Telegram Bot
+      // 1. Входящий Webhook от Telegram Bot
       if (bodyJson.message && bodyJson.message.chat) {
         const chatId = String(bodyJson.message.chat.id);
         const text = (bodyJson.message.text || "").trim();
@@ -39,13 +30,11 @@ export default {
             await env.BILLIARDS_KV.put(`role:${chatId}`, "ADMIN");
             ctx.waitUntil(sendTelegramMessage(env, chatId, "✅ <b>Успешно!</b> Вам предоставлены права <b>Администратора</b>."));
             return new Response("OK", { status: 200 });
-          } 
-          else if (roleArg === "operator" && operatorPass && passArg === operatorPass) {
+          } else if (roleArg === "operator" && operatorPass && passArg === operatorPass) {
             await env.BILLIARDS_KV.put(`role:${chatId}`, "OPERATOR");
             ctx.waitUntil(sendTelegramMessage(env, chatId, "✅ <b>Успешно!</b> Вам предоставлены права <b>Оператора</b>."));
             return new Response("OK", { status: 200 });
-          } 
-          else {
+          } else {
             ctx.waitUntil(sendTelegramMessage(env, chatId, "❌ <b>Ошибка!</b> Неверная роль или пароль."));
             return new Response("OK", { status: 200 });
           }
@@ -61,14 +50,15 @@ export default {
         const argValue = parts[2] ? Number(parts[2]) : null;
 
         if (text.includes("Получить информацию") || cmd === "/status" || cmd === "/start") {
-          const topic = cmd === "/status" && parts[1] 
-            ? `billiards/${env.CLUB_PREFIX}_table${parts[1]}/cmd` 
-            : "billiards/all/cmd";
-          ctx.waitUntil(publishOrQueue(env, topic, { event: "REQUEST_STATUS", requestedBy: chatId }, `cmd_${Date.now()}`));
+          const topic =
+            cmd === "/status" && parts[1]
+              ? `billiards/${env.CLUB_PREFIX}_table${parts[1]}/cmd`
+              : "billiards/all/cmd";
+          ctx.waitUntil(publishOrQueue(env, ctx, topic, { event: "REQUEST_STATUS", requestedBy: chatId }, `cmd_${Date.now()}`));
           return new Response("OK", { status: 200 });
         }
 
-        const managementCommands = ["/reset", "/test_light", "/resetcash", "/setprice", "/setmin"];
+        const managementCommands = ["/reset_time", "/test_light", "/reset_cash", "/set_price", "/set_min", "/ota"];
         if (managementCommands.includes(cmd)) {
           if (userRole !== "ADMIN") {
             ctx.waitUntil(sendTelegramMessage(env, chatId, "⛔ <b>Отказано в доступе.</b>"));
@@ -80,26 +70,84 @@ export default {
             return new Response("OK", { status: 200 });
           }
 
-          const targetTopic = `billiards/${env.CLUB_PREFIX}_table${targetTableNum}/cmd`;
+          const isAllTables = targetTableNum.toLowerCase() === "all";
+          const targetTopic = isAllTables
+            ? "billiards/all/cmd"
+            : `billiards/${env.CLUB_PREFIX}_table${targetTableNum}/cmd`;
           const actionId = `mgmt_${cmd}_${Date.now()}`;
 
-          if (cmd === "/reset") {
-            ctx.waitUntil(publishOrQueue(env, targetTopic, { event: "RESET_SESSION", requestedBy: chatId }, actionId));
+          if (cmd === "/ota") {
+            const customUrl = parts[2];
+            if (customUrl && !customUrl.startsWith("https://")) {
+              ctx.waitUntil(sendTelegramMessage(env, chatId, "❌ <b>Ошибка:</b> Ссылка на прошивку должна начинаться с <code>https://</code>"));
+              return new Response("OK", { status: 200 });
+            }
+
+            const firmwareUrl = customUrl || env.OTA_FIRMWARE_URL?.trim() || "";
+            if (!firmwareUrl) {
+              ctx.waitUntil(
+                sendTelegramMessage(
+                  env,
+                  chatId,
+                  "❌ <b>Ошибка:</b> URL прошивки не задан. Укажите его в <code>OTA_FIRMWARE_URL</code> или передайте вторым аргументом: <code>/ota 4 https://...</code>"
+                )
+              );
+              return new Response("OK", { status: 200 });
+            }
+
+            const targetLabel = isAllTables ? "всех столов" : `стола №${targetTableNum}`;
+
+            ctx.waitUntil(
+              publishOrQueue(
+                env,
+                ctx,
+                targetTopic,
+                { event: "OTA_UPDATE", url: firmwareUrl, requestedBy: chatId },
+                actionId
+              )
+            );
+            ctx.waitUntil(
+              sendTelegramMessage(
+                env,
+                chatId,
+                `🚀 <b>OTA-обновление отправлено для ${targetLabel}!</b>\nФайл: <code>${firmwareUrl}</code>`
+              )
+            );
+          } else if (cmd === "/reset_time") {
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "RESET_SESSION", requestedBy: chatId }, actionId));
           } else if (cmd === "/test_light") {
-            ctx.waitUntil(publishOrQueue(env, targetTopic, { event: "TEST_LIGHT", requestedBy: chatId }, actionId));
-          } else if (cmd === "/resetcash") {
-            ctx.waitUntil(publishOrQueue(env, targetTopic, { event: "RESET_CASH", requestedBy: chatId }, actionId));
-          } else if (cmd === "/setprice" && argValue !== null) {
-            ctx.waitUntil(publishOrQueue(env, targetTopic, { event: "SET_PRICE_1H", value: argValue, requestedBy: chatId }, actionId));
-          } else if (cmd === "/setmin" && argValue !== null) {
-            ctx.waitUntil(publishOrQueue(env, targetTopic, { event: "SET_MIN_THRESHOLD", value: argValue, requestedBy: chatId }, actionId));
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "TEST_LIGHT", requestedBy: chatId }, actionId));
+          } else if (cmd === "/reset_cash") {
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "RESET_CASH", requestedBy: chatId }, actionId));
+          } else if (cmd === "/set_price" && argValue !== null && Number.isFinite(argValue) && argValue > 0) {
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "SET_PRICE_1H", value: argValue, requestedBy: chatId }, actionId));
+          } else if (cmd === "/set_min" && argValue !== null && Number.isFinite(argValue) && argValue >= 1) {
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "SET_MIN_THRESHOLD", value: argValue, requestedBy: chatId }, actionId));
           }
         }
       }
 
-      // 💳 4. Входящий Webhook от Finik (Платежи) с защитой от дублей
+      // 2. Входящий Webhook от Finik (Платежи) с защитой от дублей
       const { status, amount, transactionId, transactionType, fields } = bodyJson;
       if (status === "SUCCEEDED" && transactionType === "DEBIT") {
+        if (!transactionId) {
+          console.warn("⚠️ Получен платёж без transactionId, пропускаем для безопасности");
+          return new Response(JSON.stringify({ status: "ignored_no_tx_id" }), { status: 200 });
+        }
+
+        const uniqueTxKey = `pay_tx_${transactionId}`;
+        const alreadyProcessed = await env.BILLIARDS_KV.get(uniqueTxKey);
+        if (alreadyProcessed) {
+          console.log(`🔁 Дубликат платежа TX: ${transactionId} проигнорирован (уже обработан: ${alreadyProcessed})`);
+          return new Response(JSON.stringify({ status: "duplicate_ignored" }), { status: 200 });
+        }
+
+        const numericAmount = Number(amount);
+        if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+          console.warn(`⚠️ Некорректная сумма платежа для TX ${transactionId}: ${amount}`);
+          return new Response(JSON.stringify({ status: "invalid_amount" }), { status: 200 });
+        }
+
         const payerName = fields?.qrComment || "Неизвестный";
         const tableName = fields?.name || "Стол №1";
 
@@ -110,28 +158,30 @@ export default {
           tableNum = tableMatch ? tableMatch[1] : "1";
           deviceId = `${env.CLUB_PREFIX}_table${tableNum}`;
         } else {
-          const match = deviceId.match(/(\d+)/);
+          const match = String(deviceId).match(/(\d+)/);
           if (match) tableNum = match[1];
         }
+
+        // Помечаем транзакцию как принятую до постановки в отправку (TTL 2 дня = 172800 сек)
+        await env.BILLIARDS_KV.put(
+          uniqueTxKey,
+          JSON.stringify({ processedAt: new Date().toISOString(), deviceId, amount: numericAmount }),
+          { expirationTtl: 172800 }
+        );
 
         const targetTopic = `billiards/${deviceId}/cmd`;
         const payload = {
           event: "PAYMENT_SUCCESS",
-          amount: Number(amount),
+          amount: numericAmount,
           txId: transactionId,
           payer: payerName,
-          deviceId: deviceId,
-          tableName: tableName,
+          deviceId,
+          tableName,
           timestamp: Math.floor(Date.now() / 1000)
         };
 
-        // Уникальный ID платежа для предотвращения дублирования
-        const uniqueTxKey = `pay_tx_${transactionId}`;
-        
-        console.log(`🚀 Payment success for TX: ${transactionId}. Publishing to [${targetTopic}]`);
-        
-        // Отправляем с защитой через очередь и проверкой дубликатов
-        ctx.waitUntil(publishOrQueue(env, targetTopic, payload, uniqueTxKey));
+        console.log(`🚀 Payment success for TX: ${transactionId}. Amount: ${numericAmount}. Publishing to [${targetTopic}]`);
+        ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, payload, uniqueTxKey));
       }
 
       return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
@@ -142,111 +192,18 @@ export default {
   }
 };
 
-/**
- * Безопасная публикация в MQTT. Если связь упала — сохраняет в KV под уникальным ID (без дублей).
- */
-async function publishOrQueue(env: Env, topic: string, payload: any, uniqueId: string): Promise<void> {
-  try {
-    // Пытаемся отправить сразу
-    await sendMqttWebSocket(env, topic, payload);
-    
-    // Если успешно ушло, пробуем попутно прочистить старые зависшие задачи из очереди
-    ctx_processQueueAsync(env);
-  } catch (err) {
-    console.warn(`⚠️ MQTT недоступен для [${uniqueId}], сохраняем в KV очередь:`, err);
-    // Сохраняем в KV с префиксом queue:, чтобы защититься от дубликатов по uniqueId
-    await env.BILLIARDS_KV.put(`queue:${uniqueId}`, JSON.stringify({ topic, payload }), {
-      expirationTtl: 86400 // Хранить до 24 часов
-    });
-  }
-}
-
-// Фоновый прогон очереди без блокировки основного ответа
-function ctx_processQueueAsync(env: Env) {
-  // Запускаем асинхронно без await, чтобы не задерживать ответ
-  processKvQueue(env).catch(e => console.error("Queue process error:", e));
-}
-
-async function processKvQueue(env: Env): Promise<void> {
-  const list = await env.BILLIARDS_KV.list({ prefix: "queue:" });
-  if (!list || list.keys.length === 0) return;
-
-  for (const keyInfo of list.keys) {
-    const dataStr = await env.BILLIARDS_KV.get(keyInfo.name);
-    if (!dataStr) {
-      await env.BILLIARDS_KV.delete(keyInfo.name);
-      continue;
-    }
-
-    try {
-      const { topic, payload } = JSON.parse(dataStr);
-      await sendMqttWebSocket(env, topic, payload);
-      // Успешно ушло — удаляем из очереди
-      await env.BILLIARDS_KV.delete(keyInfo.name);
-      console.log(`✅ Восстановлено из очереди KV: ${keyInfo.name}`);
-    } catch (e) {
-      // Брокер снова недоступен — прерываем цикл, попробуем в следующий раз
-      break;
-    }
-  }
-}
-
-async function sendMqttWebSocket(env: Env, topic: string, payload: any): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const host = (env.MQTT_BROKER_URL || "")
-      .replace(/^wss:\/\//, "")
-      .replace(/^mqtts:\/\//, "")
-      .replace(/^https:\/\//, "")
-      .replace(/:8883$/, "")
-      .replace(/:8084$/, "")
-      .replace(/\/mqtt$/, "")
-      .trim();
-
-    const username = env.MQTT_USER?.trim() || "";
-    const password = env.MQTT_PASS?.trim() || "";
-    const clientId = `cf_worker_${Math.random().toString(16).substring(2, 8)}`;
-    const wsUrl = `wss://${host}:8084/mqtt`;
-
-    const client = mqtt.connect(wsUrl, {
-      clientId: clientId,
-      username: username,
-      password: password,
-      connectTimeout: 6000,
-      reconnectPeriod: 0,
-      clean: true,
-      rejectUnauthorized: false
-    });
-
-    const timeout = setTimeout(() => {
-      client.end(true);
-      reject(new Error("MQTT WebSocket Connection Timeout"));
-    }, 7000);
-
-    client.on("connect", () => {
-      client.publish(topic, JSON.stringify(payload), { qos: 1 }, (err) => {
-        clearTimeout(timeout);
-        client.end(true);
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      });
-    });
-
-    client.on("error", (err) => {
-      clearTimeout(timeout);
-      client.end(true);
-      reject(err);
-    });
-  });
-}
-
 async function sendTelegramMessage(env: Env, chatId: string, text: string): Promise<void> {
-  const url = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`;
-  await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text: text, parse_mode: "HTML" })
-  });
+  try {
+    const url = `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: "HTML" })
+    });
+    if (!res.ok) {
+      console.warn(`⚠️ Telegram sendMessage HTTP ${res.status}`);
+    }
+  } catch (err) {
+    console.warn("⚠️ Ошибка отправки сообщения в Telegram:", err);
+  }
 }

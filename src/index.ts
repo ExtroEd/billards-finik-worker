@@ -70,47 +70,32 @@ export default {
             return new Response("OK", { status: 200 });
           }
 
-          const isAllTables = targetTableNum.toLowerCase() === "all";
-          const targetTopic = isAllTables
-            ? "billiards/all/cmd"
-            : `billiards/${env.CLUB_PREFIX}_table${targetTableNum}/cmd`;
+          const targetTopic = `billiards/${env.CLUB_PREFIX}_table${targetTableNum}/cmd`;
           const actionId = `mgmt_${cmd}_${Date.now()}`;
 
           if (cmd === "/ota") {
-            const customUrl = parts[2];
+            const customUrl = (parts[2] || "").trim();
             if (customUrl && !customUrl.startsWith("https://")) {
               ctx.waitUntil(sendTelegramMessage(env, chatId, "❌ <b>Ошибка:</b> Ссылка на прошивку должна начинаться с <code>https://</code>"));
               return new Response("OK", { status: 200 });
             }
 
-            const firmwareUrl = customUrl || env.OTA_FIRMWARE_URL?.trim() || "";
-            if (!firmwareUrl) {
-              ctx.waitUntil(
-                sendTelegramMessage(
-                  env,
-                  chatId,
-                  "❌ <b>Ошибка:</b> URL прошивки не задан. Укажите его в <code>OTA_FIRMWARE_URL</code> или передайте вторым аргументом: <code>/ota 4 https://...</code>"
-                )
-              );
-              return new Response("OK", { status: 200 });
+            const otaPayload: Record<string, string> = {
+              event: "OTA_UPDATE",
+              requestedBy: chatId,
+            };
+            if (customUrl) {
+              otaPayload.url = customUrl;
             }
 
-            const targetLabel = isAllTables ? "всех столов" : `стола №${targetTableNum}`;
-
-            ctx.waitUntil(
-              publishOrQueue(
-                env,
-                ctx,
-                targetTopic,
-                { event: "OTA_UPDATE", url: firmwareUrl, requestedBy: chatId },
-                actionId
-              )
-            );
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, otaPayload, actionId));
             ctx.waitUntil(
               sendTelegramMessage(
                 env,
                 chatId,
-                `🚀 <b>OTA-обновление отправлено для ${targetLabel}!</b>\nФайл: <code>${firmwareUrl}</code>`
+                customUrl
+                  ? `🚀 <b>OTA-обновление отправлено для стола №${targetTableNum}!</b>\nФайл: <code>${customUrl}</code>`
+                  : `🚀 <b>OTA-обновление отправлено для стола №${targetTableNum}!</b>\nПлата возьмёт URL из <code>secrets.h</code>.`
               )
             );
           } else if (cmd === "/reset_time") {

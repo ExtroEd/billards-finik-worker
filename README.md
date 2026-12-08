@@ -17,29 +17,42 @@
 
 ## 🌟 Overview
 
-This repository contains the cloud backend service for the **IoT Billiards Club Management System**. Built on **Cloudflare Workers** using **TypeScript**, it acts as the secure bridge between external payment gateways (Finik), administrators via Telegram, and the physical ESP32 table hardware connected through an **EMQX MQTT broker**.
+This repository contains the cloud backend service for the **IoT Billiards Club Management System**. Built on **Cloudflare Workers** using **TypeScript**, it acts as the secure bridge between external payment gateways (Finik), administrators and operators via Telegram, and the physical ESP32/ESP32-S3 table hardware connected through an **EMQX MQTT broker**.
 
 ---
 
 ## 🔄 Core Features & Workflow
 
-1. **Payment Processing (Finik Webhooks):**
-   - Receives real-time debit transaction webhooks (`SUCCEEDED`).
-   - Automatically parses table numbers and client names.
-   - Publishes a secure `PAYMENT_SUCCESS` command via MQTT (WebSockets) to the specific hardware node.
+1. **Resilient Payment Processing (Finik Webhooks):**
+   - Receives real-time debit transaction webhooks (`status: "SUCCEEDED"`, `transactionType: "DEBIT"`).
+   - **Idempotency & Deduplication:** Tracks processed `transactionId` keys in **Cloudflare KV** (`pay_tx_*`, 48h TTL) to prevent duplicate session credits on webhook retries.
+   - Automatically resolves target table IDs from `fields.qrId` or `fields.name` with dynamic club prefixes (`${CLUB_PREFIX}_table<N>`).
+   - Publishes a `PAYMENT_SUCCESS` payload (amount, transaction ID, payer comment, timestamp) via MQTT (`QoS 1`).
 
-2. **Telegram Bot Integration & Command Router:**
-   - Handles incoming requests from the club's Telegram bot.
-   - Supports role-based authentication (`/login admin` / `/login operator`) backed by **Cloudflare KV**.
-   - Dispatches remote management commands (`/reset`, `/test_light`, `/resetcash`, `/setprice`, `/setmin`) to individual tables using dynamic club prefixes.
+2. **Fault-Tolerant MQTT Delivery & KV Queue (`src/mqtt.ts`):**
+   - Connects to the EMQX broker over Secure WebSockets (`wss://<host>:8084/mqtt`) with strict connection and publish timeouts.
+   - **Automatic Fallback Queue:** If the MQTT broker is temporarily unreachable, outgoing commands are persisted in **Cloudflare KV** (`queue:*`, 24h TTL) and automatically flushed in order once connectivity recovers.
+
+3. **Telegram Bot Integration & Command Router (`src/index.ts`):**
+   - Handles incoming updates from the club's Telegram bot webhook.
+   - Supports role-based authentication (`/login admin <password>` / `/login operator <password>`) stored in **Cloudflare KV** (`role:<chatId>`).
+   - **Operator & Admin Commands:**
+     - `/start`, `/status [table_num]`, or `"Получить информацию"` — requests live telemetry/status from all tables (`billiards/all/cmd`) or a specific table.
+   - **Admin-Only Management Commands:**
+     - `/reset_time <table_num>` — resets the active game session (`RESET_SESSION`).
+     - `/test_light <table_num>` — triggers a table relay/light test (`TEST_LIGHT`).
+     - `/reset_cash <table_num>` — clears accumulated cash counters (`RESET_CASH`).
+     - `/set_price <table_num> <amount>` — updates the hourly rate (`SET_PRICE_1H`).
+     - `/set_min <table_num> <minutes>` — updates the minimum session threshold (`SET_MIN_THRESHOLD`).
+     - `/ota <table_num> [https_url]` — triggers Over-The-Air firmware updates (`OTA_UPDATE`) using either a custom HTTPS binary URL or the device's default firmware URL.
 
 ---
 
 ## 🛠️ Tech Stack
 
-* **Core Runtime:** Cloudflare Workers (V8 Serverless JavaScript/TypeScript environment)
-* **Storage:** Cloudflare KV (for role-based access control binding)
-* **Messaging:** `mqtt` npm package over Secure WebSockets (`WSS` via port 8084)
+* **Core Runtime:** Cloudflare Workers (V8 Serverless TypeScript environment)
+* **Storage & State:** Cloudflare KV (`BILLIARDS_KV` for RBAC roles, payment deduplication, and offline MQTT message queuing)
+* **Messaging:** `mqtt` npm package over Secure WebSockets (`WSS` on port `8084`, `QoS 1`)
 * **Tooling:** Wrangler CLI, Vitest, Prettier
 
 ---
@@ -48,7 +61,8 @@ This repository contains the cloud backend service for the **IoT Billiards Club 
 
 ```text
 ├── src/
-│   └── index.ts            # Main worker script (Webhook & Telegram router)
+│   ├── index.ts            # Main Worker entrypoint (Telegram router & Finik payment webhook)
+│   └── mqtt.ts             # MQTT over WSS publisher & KV fallback queue processor
 ├── .editorconfig           # Coding style configurations
 ├── .prettierrc             # Code formatter rules
 ├── package.json            # Dependencies & scripts

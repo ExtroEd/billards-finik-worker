@@ -18,15 +18,22 @@ export async function publishOrQueue(
   topic: string,
   payload: unknown,
   uniqueId: string
-): Promise<void> {
+): Promise<boolean> {
   try {
     await sendMqttWebSocket(env, topic, payload);
     ctx.waitUntil(processKvQueue(env));
+    return true;
   } catch (err) {
     console.warn(`⚠️ MQTT недоступен для [${uniqueId}], сохраняем в KV очередь:`, err);
-    await env.BILLIARDS_KV.put(`queue:${uniqueId}`, JSON.stringify({ topic, payload }), {
-      expirationTtl: 86400
-    });
+    try {
+      await env.BILLIARDS_KV.put(`queue:${uniqueId}`, JSON.stringify({ topic, payload }), {
+        expirationTtl: 86400
+      });
+      return true;
+    } catch (kvErr) {
+      console.error(`❌ Не удалось сохранить [${uniqueId}] в KV очередь:`, kvErr);
+      return false;
+    }
   }
 }
 

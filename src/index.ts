@@ -101,7 +101,38 @@ export default {
           } else if (cmd === "/reset_time") {
             ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "RESET_SESSION", requestedBy: chatId }, actionId));
           } else if (cmd === "/test_light") {
-            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "TEST_LIGHT", requestedBy: chatId }, actionId));
+            const rawMinutes = parts[2];
+            const minutes = rawMinutes !== undefined ? Number(rawMinutes) : null;
+
+            if (rawMinutes !== undefined && (minutes === null || !Number.isFinite(minutes) || minutes <= 0)) {
+              ctx.waitUntil(
+                sendTelegramMessage(
+                  env,
+                  chatId,
+                  "❌ <b>Ошибка:</b> Укажите корректное время в минутах (например: <code>/test_light 2 10</code>)."
+                )
+              );
+              return new Response("OK", { status: 200 });
+            }
+
+            const payload: { event: string; requestedBy: string; minutes?: number } = {
+              event: "TEST_LIGHT",
+              requestedBy: chatId,
+            };
+            if (minutes !== null) {
+              payload.minutes = minutes;
+            }
+
+            ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, payload, actionId));
+            ctx.waitUntil(
+              sendTelegramMessage(
+                env,
+                chatId,
+                minutes !== null
+                  ? `💡 <b>Команда теста света отправлена для стола №${targetTableNum}</b> на <b>${minutes} мин</b>.`
+                  : `💡 <b>Команда теста света отправлена для стола №${targetTableNum}</b>.`
+              )
+            );
           } else if (cmd === "/reset_cash") {
             ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, { event: "RESET_CASH", requestedBy: chatId }, actionId));
           } else if (cmd === "/set_price" && argValue !== null && Number.isFinite(argValue) && argValue > 0) {
@@ -147,13 +178,6 @@ export default {
           if (match) tableNum = match[1];
         }
 
-        // Помечаем транзакцию как принятую до постановки в отправку (TTL 2 дня = 172800 сек)
-        await env.BILLIARDS_KV.put(
-          uniqueTxKey,
-          JSON.stringify({ processedAt: new Date().toISOString(), deviceId, amount: numericAmount }),
-          { expirationTtl: 172800 }
-        );
-
         const targetTopic = `billiards/${deviceId}/cmd`;
         const payload = {
           event: "PAYMENT_SUCCESS",
@@ -165,8 +189,19 @@ export default {
           timestamp: Math.floor(Date.now() / 1000)
         };
 
-        console.log(`🚀 Payment success for TX: ${transactionId}. Amount: ${numericAmount}. Publishing to [${targetTopic}]`);
-        ctx.waitUntil(publishOrQueue(env, ctx, targetTopic, payload, uniqueTxKey));
+        ctx.waitUntil(
+          (async () => {
+            const queuedOrSent = await publishOrQueue(env, ctx, targetTopic, payload, uniqueTxKey);
+            if (queuedOrSent) {
+              await env.BILLIARDS_KV.put(
+                uniqueTxKey,
+                JSON.stringify({ processedAt: new Date().toISOString(), deviceId, amount: numericAmount }),
+                { expirationTtl: 172800 }
+              );
+              console.log(`🚀 Payment processed for TX: ${transactionId}. Amount: ${numericAmount}. Topic: [${targetTopic}]`);
+            }
+          })()
+        );
       }
 
       return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
